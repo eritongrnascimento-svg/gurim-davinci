@@ -34,7 +34,9 @@ Para relatar uma falha de segurança, veja [SECURITY.md](SECURITY.md).
 
 | Item | Situação |
 |---|---|
-| NVIDIA (RTX 3060 Ti), DaVinci Resolve 21.1 gratuito | Testado |
+| Instalar, atualizar, voltar e remover, em máquina virtual com o Gurim OS 0.5.6 | Testado com um pacote de teste |
+| Pacote oficial 21.1 (Linux) | Formato e integridade conferidos; instalação completa em PC real ainda não testada |
+| NVIDIA (CUDA) | Não testado em placa real |
 | AMD | Não testado em placa real |
 | DaVinci Resolve Studio, chave USB e painéis | Não testado |
 
