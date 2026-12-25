@@ -1,0 +1,895 @@
+#!/usr/bin/python3 -I
+"""Gurim DaVinci: ajudante de administrador, chamado pelo pkexec. Só estes pedidos, nada além:
+  instalar ARQUIVO.run    instala ou atualiza o DaVinci Resolve em /opt/resolve
+  placa                   prepara a placa de vídeo (NVIDIA ou AMD) e refaz os atalhos
+  voltar                  volta para a versão anterior guardada
+  apagar-anterior         apaga a versão anterior guardada
+  remover                 remove o DaVinci Resolve; projetos e arquivos que a pessoa acrescentou ficam
+Nada do pacote é executado como administrador: o conteúdo é extraído pelo unsquashfs dentro de um serviço sem rede e
+com o sistema somente para leitura. Fala com a janela por linhas "gurim-progresso:0-100:texto", "gurim-aviso:" e "gurim-erro:".
+Se a entrada padrão fechar antes da troca final, desfaz tudo e para."""
+import errno
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import pwd
+import re
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True          # senão sobraria um __pycache__ ao remover o pacote
+sys.path.insert(0, "/usr/lib/gurim-davinci")
+import pacote as P  # noqa: E402
+
+UID = os.environ.get("PKEXEC_UID", "")
+os.environ.clear()
+os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C.UTF-8", HOME="/root")
+os.umask(0o022)
+OPT, DESTINO, NOVO, ANTERIOR = "/opt", "/opt/resolve", "/opt/.gurim-davinci-novo", "/opt/.gurim-davinci-anterior"
+ESTADO = "/var/lib/gurim-davinci"
+REGISTRO, REGISTRO_ANT = f"{ESTADO}/instalacao.json", f"{ESTADO}/anterior.json"
+COMUM = "/var/BlackmagicDesign/DaVinci Resolve"
+REGRA = "/etc/udev/rules.d/70-gurim-davinci.rules"
+APPS, ICONES, MIME = "/usr/share/applications", "/usr/share/icons/hicolor", "/usr/share/mime/packages"
+CERT = "/etc/pki/tls/certs/ca-bundle.crt"
+# pastas onde o próprio Resolve grava; o resto fica só do administrador
+GRAVAVEIS = (".license", "easyDCP", "LUT", "Extras", "Apple Immersive", "Apple Immersive/Calibration", "Immersive",
+             "Immersive/Canon", "Immersive/Canon/STMap", "Fairlight", "logs", "GPUCache")
+# cada item: nomes aceitos, do mais novo para o mais antigo
+BIBLIOTECAS = [("libapr1t64", "libapr1"), ("libaprutil1t64", "libaprutil1"), ("libasound2t64", "libasound2"),
+               ("libglib2.0-0t64", "libglib2.0-0"), ("libssl3t64", "libssl3")] + [(n,) for n in (
+    "dbus fontconfig libbz2-1.0 libcrypt1 libdbus-1-3 libexpat1 libfontconfig1 libfreetype6 libglu1-mesa libglvnd0 libegl1 libgl1 "
+    "libopengl0 libgomp1 libice6 libnuma1 libpulse0 libsm6 libstdc++6 libsystemd0 libudev1 libusb-1.0-0 libuuid1 libx11-6 "
+    "libx11-xcb1 libxau6 libxcb-composite0 libxcb-cursor0 libxcb-damage0 libxcb-dri2-0 libxcb-dri3-0 libxcb-glx0 libxcb-icccm4 "
+    "libxcb-image0 libxcb-keysyms1 libxcb-present0 libxcb-randr0 libxcb-render-util0 libxcb-render0 libxcb-shape0 libxcb-shm0 "
+    "libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xinerama0 libxcb-xinput0 libxcb-xkb1 libxcb1 libxcursor1 libxext6 libxfixes3 "
+    "libxi6 libxinerama1 libxkbcommon-x11-0 libxkbcommon0 libxrandr2 libxrender1 libxtst6 libxxf86vm1 ocl-icd-libopencl1 "
+    "ca-certificates pipewire-alsa").split()]
+ATALHOS = {"com.blackmagicdesign.resolve.desktop": ("DaVinciResolve.desktop", "DaVinci Resolve"),
+           "com.blackmagicdesign.resolve-Panels.desktop": ("DaVinciControlPanelsSetup.desktop", "DaVinci Control Panels Setup"),
+           "com.blackmagicdesign.resolve-CaptureLogs.desktop": ("DaVinciResolveCaptureLogs.desktop", "DaVinci Resolve: registros para o suporte"),
+           "com.blackmagicdesign.rawplayer.desktop": ("blackmagicraw-player.desktop", "Blackmagic RAW Player"),
+           "com.blackmagicdesign.rawspeedtest.desktop": ("blackmagicraw-speedtest.desktop", "Blackmagic RAW Speed Test")}
+
+
+class Erro(Exception):
+    pass
+
+
+def dizer(tipo, *partes):
+    try:
+        print(f"gurim-{tipo}:" + ":".join(str(p).replace("\n", " ") for p in partes), flush=True)
+    except OSError:
+        pass            # a janela fechou: o trabalho já começado termina ou é desfeito do mesmo jeito
+
+
+def progresso(p, texto):
+    dizer("progresso", int(p), texto)
+
+
+def pediu_parar():
+    """A janela mantém a entrada aberta; fechar ou escrever nela é pedir para parar."""
+    try:
+        return bool(select.select([0], [], [], 0)[0])
+    except (OSError, ValueError):
+        return True
+
+
+def rodar(a, **k):
+    return subprocess.run(a, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          errors="replace", **k)
+
+
+def quem():
+    try:
+        u = pwd.getpwuid(int(UID))
+    except (KeyError, ValueError, TypeError):
+        raise Erro("Abra pelo Gurim DaVinci, com o seu usuário.")
+    if u.pw_uid == 0:
+        raise Erro("Abra com o seu usuário, não como administrador.")
+    return u
+
+
+def aberto():
+    """O Resolve está rodando a partir de /opt/resolve?"""
+    for p in glob.glob("/proc/[0-9]*/exe"):
+        try:
+            if os.readlink(p).startswith(DESTINO + "/"):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def gravar(caminho, texto, modo=0o644):
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    t = caminho + ".gurim-novo"
+    with open(t, "w", encoding="utf-8") as f:
+        f.write(texto)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(t, modo)
+    os.replace(t, caminho)
+
+
+def ler_json(caminho):
+    try:
+        with open(caminho, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def dono_dpkg(caminho):
+    r = rodar(["dpkg-query", "-S", caminho])
+    return r.stdout.split(":")[0].strip() if r.returncode == 0 else ""
+
+
+# ---------------------------------------------------------------- pacotes do sistema
+def instalado(n):
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${db:Status-Status}\n", n], capture_output=True, text=True)
+    return "installed" in r.stdout.split()
+
+
+def existe(n):
+    r = subprocess.run(["apt-cache", "policy", n], capture_output=True, text=True)
+    m = re.search(r"Candidate: (\S+)", r.stdout)
+    return bool(m) and m.group(1) != "(none)"
+
+
+def apt(pacotes, texto, p):
+    """Instala sem remover nada. Só chama o apt se algo faltar, então funciona sem internet quando está tudo no lugar."""
+    if not pacotes:
+        return
+    progresso(p, texto)
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_SUSPEND": "1"}
+    base = ["apt-get", "-q", "-y", "-o", "DPkg::Lock::Timeout=120", "-o", "Dpkg::Options::=--force-confold"]
+    r = rodar([*base, "--no-remove", "--no-install-recommends", "install", *pacotes], env=env)
+    if r.returncode:
+        rodar([*base, "update"], env=env)
+        r = rodar([*base, "--no-remove", "--no-install-recommends", "install", *pacotes], env=env)
+    print(r.stdout[-6000:], file=sys.stderr)
+    if r.returncode:
+        raise Erro("Não consegui instalar os componentes do sistema. Confira a internet e se há outra atualização em andamento.")
+
+
+def bibliotecas():
+    falta, usados = [], []
+    for nomes in BIBLIOTECAS:
+        tem = next((n for n in nomes if instalado(n)), None)
+        usados.append(tem or nomes[0])
+        if tem:
+            continue
+        n = next((n for n in nomes if existe(n)), None)
+        if not n:
+            rodar(["apt-get", "-q", "update"])
+            n = next((n for n in nomes if existe(n)), None)
+        if not n:
+            raise Erro(f"O componente {nomes[0]} não existe neste sistema. O Gurim DaVinci precisa do Gurim OS 0.5 ou mais novo.")
+        usados[-1] = n
+        falta.append(n)
+    apt(falta, "Instalando os componentes que faltam", 2)
+    return usados
+
+
+def proteger(pacotes):
+    """O que o Resolve usa deixa de sair num "autoremove". Devolve só os que este programa marcou."""
+    auto = set(rodar(["apt-mark", "showauto", *pacotes]).stdout.split())
+    alvo = [p for p in pacotes if p in auto]
+    if alvo:
+        rodar(["apt-mark", "manual", *alvo])
+    return alvo
+
+
+# ---------------------------------------------------------------- placa de vídeo
+def placas(raiz="/sys/bus/pci/devices"):
+    v = set()
+    for d in glob.glob(raiz + "/*"):
+        try:
+            with open(d + "/class") as f, open(d + "/vendor") as g:
+                if f.read().startswith("0x03"):
+                    v.add({"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}.get(g.read().strip(), "outra"))
+        except OSError:
+            pass
+    return v
+
+
+def opencl_amd(usuario, icd, env):
+    """Pergunta ao clinfo, como o usuário, se há uma placa AMD com suporte a imagem neste OpenCL."""
+    r = subprocess.run(["setpriv", f"--reuid={usuario.pw_uid}", f"--regid={usuario.pw_gid}", "--init-groups", "--reset-env",
+                        "env", f"HOME={usuario.pw_dir}", f"OCL_ICD_VENDORS={icd}", *[f"{k}={v}" for k, v in env.items()],
+                        "timeout", "60", "clinfo", "--raw"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    return serve_amd(r.stdout)
+
+
+def serve_amd(texto):
+    ap = {}
+    for l in texto.splitlines():
+        m = re.match(r"\s*\[([^\]]+)\]\s+(CL_DEVICE_\w+)\s+(.*)", l)
+        if m:
+            ap.setdefault(m.group(1), {})[m.group(2)] = m.group(3).strip()
+    return any("GPU" in d.get("CL_DEVICE_TYPE", "") and d.get("CL_DEVICE_IMAGE_SUPPORT") == "CL_TRUE"
+               and ("AMD" in d.get("CL_DEVICE_VENDOR", "") or "Advanced Micro" in d.get("CL_DEVICE_VENDOR", "")) for d in ap.values())
+
+
+def icd_de(pacote):
+    r = rodar(["dpkg-query", "-L", pacote])
+    return next((l for l in r.stdout.splitlines() if l.startswith("/etc/OpenCL/vendors/") and l.endswith(".icd")), "")
+
+
+def preparar_placa(usuario, p=6):
+    """Devolve {"placa", "ambiente", "pacotes", "ok", "texto"}. O ambiente vai para o atalho do Resolve."""
+    v = placas()
+    if "nvidia" in v and os.path.exists("/proc/driver/nvidia/version"):
+        r = subprocess.run(["dpkg-query", "-W", "-f", "${db:Status-Status} ${Package} ${Version}\n", "libnvidia-gl-*", "nvidia-utils-*",
+                            "libnvidia-compute-*"], capture_output=True, text=True)
+        pac = []
+        m = re.search(r"^installed (?:libnvidia-gl|nvidia-utils|libnvidia-compute)-(\d+(?:-server)?) (\S+)$", r.stdout, re.M)
+        if m:
+            pac = [f"libnvidia-{t}-{m.group(1)}" for t in ("compute", "encode", "decode")]
+            apt([f"{x}={m.group(2)}" for x in pac if not instalado(x)], "Instalando a aceleração da NVIDIA", p)
+        ok = any(os.path.exists(f"/usr/lib/x86_64-linux-gnu/{b}") for b in ("libcuda.so.1",))
+        return {"placa": "nvidia", "ambiente": {}, "pacotes": pac, "ok": ok,
+                "texto": "NVIDIA com CUDA pronta" if ok else "O driver da NVIDIA está sem o CUDA. Reinstale o driver pelo Gurim Update."}
+    if "amd" in v:
+        entrou = False
+        for g in ("render", "video"):       # sem estes grupos a placa não aceita cálculos
+            if g not in rodar(["id", "-nG", usuario.pw_name]).stdout.split() and rodar(["getent", "group", g]).returncode == 0:
+                rodar(["usermod", "-aG", g, usuario.pw_name])
+                entrou = True
+        if entrou:
+            dizer("aviso", "Saia da sessão e entre de novo para a placa AMD ficar disponível.")
+        # os dois não podem ficar instalados juntos: o que a pessoa já tem vem primeiro e nunca é removido
+        opcoes = sorted((("rocm-opencl-icd", {}, "ROCm"), ("mesa-opencl-icd", {"RUSTICL_ENABLE": "radeonsi"}, "Mesa")),
+                        key=lambda o: not instalado(o[0]))
+        for pac, env, nome in opcoes:
+            ja_tinha = instalado(pac)
+            if not (ja_tinha or existe(pac)):
+                continue
+            try:
+                apt([x for x in (pac, "clinfo") if not instalado(x)], f"Instalando a aceleração da AMD ({nome})", p)
+            except Erro:
+                continue
+            icd = icd_de(pac)
+            progresso(p + 2, f"Testando a placa AMD com o {nome}")
+            if icd and opencl_amd(usuario, icd, env):
+                return {"placa": "amd", "ambiente": {"OCL_ICD_VENDORS": icd, **env}, "pacotes": [pac], "ok": True,
+                        "texto": f"AMD com OpenCL pronta ({nome})"}
+            if not ja_tinha:
+                rodar(["dpkg", "--remove", pac])      # não serviu: sai o que acabou de entrar; o dpkg recusa se algo depender dele
+        return {"placa": "amd", "ambiente": {}, "pacotes": [], "ok": False,
+                "texto": "A placa AMD não respondeu ao teste de OpenCL. O DaVinci pode não abrir."}
+    if "nvidia" in v:
+        return {"placa": "nvidia", "ambiente": {}, "pacotes": [], "ok": False,
+                "texto": "Falta o driver da NVIDIA. Instale na aba Drivers do Gurim Update."}
+    return {"placa": "intel" if "intel" in v else "nenhuma", "ambiente": {}, "pacotes": [], "ok": False,
+            "texto": "O DaVinci Resolve precisa de uma placa NVIDIA ou AMD."}
+
+
+# ---------------------------------------------------------------- extração
+def abrir_do_usuario(caminho, u):
+    """Abre com as permissões do usuário, para não ler por ele o que ele não poderia ler."""
+    grupos = os.getgrouplist(u.pw_name, u.pw_gid)
+    antes = os.getgroups()
+    os.setgroups(grupos)
+    os.setegid(u.pw_gid)
+    os.seteuid(u.pw_uid)
+    try:
+        fd = os.open(caminho, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError as e:
+        raise Erro(f"Não consegui abrir o pacote ({e.strerror}).")
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+        os.setgroups(antes)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Erro("O pacote escolhido não é um arquivo.")
+    return fd
+
+
+def cercado(fd, args, gravar_em=None, **k):
+    """unsquashfs num serviço sem rede e com o sistema somente para leitura; o pacote entra pela entrada padrão."""
+    a = ["systemd-run", "--quiet", "--pipe", "--wait", "--collect", "--service-type=exec"]
+    for x in ("ProtectSystem=strict", "ProtectHome=yes", "PrivateNetwork=yes", "PrivateDevices=yes", "PrivateTmp=yes",
+              "NoNewPrivileges=yes", "ProtectKernelTunables=yes", "ProtectControlGroups=yes", "RestrictSUIDSGID=yes",
+              "CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN", "RuntimeMaxSec=3600", *([f"ReadWritePaths={gravar_em}"] if gravar_em else [])):
+        a += ["-p", x]
+    os.lseek(fd, 0, os.SEEK_SET)
+    return subprocess.Popen([*a, "unsquashfs", *args], stdin=fd, stdout=subprocess.PIPE, **k)
+
+
+def listar(fd, inicio):
+    """Confere a lista antes de extrair: só pastas, arquivos e atalhos internos. Devolve o tamanho total."""
+    p = cercado(fd, ["-no-progress", "-o", str(inicio), "-lln", "/proc/self/fd/0"], stderr=subprocess.DEVNULL)
+    total, vistos = 0, set()
+    for l in p.stdout:
+        m = re.match(r"([-dl])[-rwxstST]{9} \d+/\d+ +(\d+) \d{4}-\d\d-\d\d \d\d:\d\d squashfs-root(?:/(.*))?$", l.decode("utf-8", "replace").rstrip("\n"))
+        if not m:
+            if l.strip():
+                p.kill()
+                raise Erro("O pacote tem itens que não fazem parte do DaVinci Resolve. Baixe de novo no site oficial.")
+            continue
+        nome = m.group(3) or ""
+        if set(l[:10].decode("ascii", "replace")) & set("sStT"):
+            p.kill()
+            raise Erro("O pacote tem itens com permissão especial, que o DaVinci Resolve não usa. Baixe de novo no site oficial.")
+        if m.group(1) == "l":
+            nome, _, alvo = nome.partition(" -> ")
+            if alvo.startswith("/") or os.path.normpath(os.path.join(os.path.dirname(nome), alvo)).startswith(".."):
+                p.kill()
+                raise Erro("O pacote tem um atalho para fora dele. Baixe de novo no site oficial.")
+        elif m.group(1) == "-":
+            total += int(m.group(2))
+        vistos.add(nome)
+    if p.wait() or not {"bin/resolve", "filelist.txt", "docs/License.html", "share/DaVinciResolve.desktop"} <= vistos:
+        raise Erro("O pacote está com defeito ou não é o DaVinci Resolve. Baixe de novo no site oficial.")
+    return total
+
+
+def extrair(fd, inicio, de, ate):
+    os.mkdir(NOVO, 0o700)
+    p = cercado(fd, ["-percentage", "-no-xattrs", "-o", str(inicio), "-d", f"{NOVO}/arvore", "/proc/self/fd/0"], gravar_em=NOVO,
+                stderr=subprocess.PIPE)
+    os.set_blocking(p.stdout.fileno(), False)
+    resto, erros = b"", b""
+    while p.poll() is None:
+        pronto = select.select([p.stdout, p.stderr], [], [], 0.5)[0]
+        if p.stderr in pronto:
+            erros = (erros + os.read(p.stderr.fileno(), 65536))[-4000:]
+        if p.stdout in pronto:
+            resto += p.stdout.read() or b""
+            *linhas, resto = re.split(rb"[\r\n]", resto)
+            nums = [int(x) for x in linhas if x.strip().isdigit()]
+            if nums:
+                progresso(de + (ate - de) * min(nums[-1], 100) / 100, "Copiando o DaVinci Resolve")
+        if pediu_parar():
+            p.terminate()
+            p.wait()
+            raise Erro("Instalação cancelada. Nada mudou no seu computador.")
+    if p.returncode:
+        print(erros.decode("utf-8", "replace"), file=sys.stderr)
+        raise Erro("Não consegui extrair o pacote. Ele pode estar com defeito: baixe de novo.")
+
+
+def arrumar(arvore, u):
+    """Tudo do administrador e sem escrita para os outros; só as pastas em que o Resolve grava ficam com a pessoa."""
+    for r, ds, fs in os.walk(arvore):
+        os.chown(r, 0, 0)
+        os.chmod(r, 0o755)
+        for n in ds + fs:
+            c = os.path.join(r, n)
+            m = os.lstat(c).st_mode
+            os.chown(c, 0, 0, follow_symlinks=False)
+            if stat.S_ISREG(m):
+                os.chmod(c, 0o755 if m & 0o111 else 0o644)
+            elif not (stat.S_ISDIR(m) or stat.S_ISLNK(m)):
+                raise Erro("O pacote tem itens que não fazem parte do DaVinci Resolve.")
+    for g in GRAVAVEIS:
+        c = os.path.join(arvore, g)
+        if os.path.islink(c):
+            raise Erro("O pacote tem itens que não fazem parte do DaVinci Resolve.")
+        os.makedirs(c, exist_ok=True)
+        for r, ds, fs in os.walk(c):
+            for x in [r] + [os.path.join(r, n) for n in fs]:
+                os.chown(x, u.pw_uid, u.pw_gid, follow_symlinks=False)
+
+
+def lista_de(arvore):
+    try:
+        with open(f"{arvore}/filelist.txt", encoding="utf-8", errors="replace") as f:
+            return {os.path.normpath(l.strip()) for l in f if l.strip()}
+    except OSError:
+        return set()
+
+
+def da_pessoa(arvore):
+    """O que existe na instalação e não veio no pacote: licença do Studio, LUTs, plug-ins, extras baixados."""
+    lista = lista_de(arvore)
+    if not lista and os.path.exists(f"{arvore}/bin/resolve"):
+        raise Erro("A instalação atual do DaVinci Resolve está incompleta: falta a lista de arquivos dele.")
+    for r, ds, fs in os.walk(arvore):
+        rel = os.path.relpath(r, arvore)
+        for n in fs + [d for d in ds if os.path.islink(os.path.join(r, d))]:
+            c = os.path.normpath(os.path.join(rel, n))
+            if c not in lista and c.split("/")[0] not in ("logs", "GPUCache", "filelist.txt"):
+                yield c
+
+
+def descer(raiz, partes, criar_de=None):
+    """Abre a pasta passo a passo sem seguir atalhos: ninguém consegue trocá-la por um atalho no meio da cópia."""
+    fd = os.open(raiz, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for i, n in enumerate(partes):
+            if criar_de is not None:
+                try:
+                    os.mkdir(n, 0o700, dir_fd=fd)
+                    novo = True
+                except FileExistsError:
+                    novo = False
+            f2 = os.open(n, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = f2
+            if criar_de is not None and novo:
+                o = descer(criar_de, partes[:i + 1])
+                m = os.fstat(o)
+                os.close(o)
+                os.fchown(fd, m.st_uid, m.st_gid)
+                os.fchmod(fd, stat.S_IMODE(m.st_mode) & 0o775)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def levar(de, para):
+    """Copia para a versão nova o que a pessoa acrescentou. Nunca segue atalhos nem sobrescreve o que veio no pacote novo.
+    Devolve quantos itens não foram copiados."""
+    ficou = 0
+    for c in list(da_pessoa(de)):
+        *pastas, nome = c.split("/")
+        o = d = e = g = -1
+        try:
+            o = descer(de, pastas)
+            m = os.lstat(nome, dir_fd=o)
+            d = descer(para, pastas, criar_de=de)
+            if stat.S_ISLNK(m.st_mode):
+                os.symlink(os.readlink(nome, dir_fd=o), nome, dir_fd=d)
+                os.chown(nome, m.st_uid, m.st_gid, dir_fd=d, follow_symlinks=False)
+                continue
+            e = os.open(nome, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=o)
+            m = os.fstat(e)
+            if not stat.S_ISREG(m.st_mode):
+                ficou += 1
+                continue
+            g = os.open(nome, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=d)
+            with os.fdopen(os.dup(e), "rb") as x, os.fdopen(os.dup(g), "wb") as y:
+                shutil.copyfileobj(x, y, 1 << 20)
+            os.fchown(g, m.st_uid, m.st_gid)
+            os.fchmod(g, stat.S_IMODE(m.st_mode) & 0o775)
+            os.utime(g, ns=(m.st_atime_ns, m.st_mtime_ns))
+        except FileExistsError:
+            ficou += 1              # o pacote novo já traz este arquivo
+        except OSError as x:
+            if x.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT, errno.ENXIO):
+                ficou += 1
+                dizer("aviso", f"Não levei {c}: mudou durante a cópia.")
+                continue
+            raise
+        finally:
+            for f in (o, d, e, g):
+                if f >= 0:
+                    os.close(f)
+    return ficou
+
+
+def peso_da_pessoa(arvore):
+    return sum(os.lstat(os.path.join(arvore, c)).st_size for c in da_pessoa(arvore))
+
+
+# ---------------------------------------------------------------- integração com o sistema
+def atalho(original, nome, placa, principal):
+    linhas, tem = [], set()
+    for l in original.replace("RESOLVE_INSTALL_LOCATION", DESTINO).splitlines():
+        k, _, v = l.partition("=")
+        if k.startswith("Name[") or (k in ("GenericName", "Comment", "Terminal", "Version") and principal) or not l.strip():
+            continue
+        if k == "Name":
+            v = nome
+        elif k == "Exec" and placa["ambiente"]:
+            v = "env " + " ".join(f"{a}={b}" for a, b in placa["ambiente"].items()) + " " + v
+        elif k == "MimeType" and principal:
+            v = "application/x-resolveproj;application/x-resolvebin;application/x-resolvetimeline;application/x-resolvetemplatebundle;application/x-resolvedbkey;"
+        tem.add(k)
+        linhas.append(f"{k}={v}" if v or "=" in l else l)
+    if principal:
+        linhas += ["Comment=Edição, cor, efeitos e som em um só programa", "GenericName=Editor de vídeo", "Terminal=false",
+                   "Categories=AudioVideo;Video;AudioVideoEditing;", "StartupWMClass=resolve"]
+    elif "Categories" not in tem:
+        linhas.append("Categories=AudioVideo;Video;")
+    if placa["placa"] in ("nvidia", "amd"):      # notebook com duas placas: usa a mais forte
+        linhas += ["PrefersNonDefaultGPU=true", "X-KDE-RunOnDiscreteGpu=true"]
+    return "\n".join(linhas) + "\n"
+
+
+REGRAS = """# Gurim DaVinci: aparelhos da Blackmagic (1edb) e chave USB do Resolve Studio (096e), só para quem está na sessão.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1edb", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="096e", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1edb", MODE="0660", TAG+="uaccess"
+"""
+
+
+def tirar_regras_antigas():
+    """O instalador original deixa teclado e mouse legíveis por qualquer programa (hidraw em 0777). Sai se for a regra dele."""
+    marcas = {"75-davincipanel.rules": 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", MODE="0777"', "75-davincikb.rules": 'ATTRS{idVendor}=="1edb"',
+              "75-sdx.rules": 'ATTRS{idVendor}=="096e"'}
+    for n, marca in marcas.items():
+        for d in ("/usr/lib/udev/rules.d", "/etc/udev/rules.d"):
+            c = f"{d}/{n}"
+            try:
+                with open(c, encoding="utf-8", errors="replace") as f:
+                    if marca in f.read() and not dono_dpkg(c):
+                        os.unlink(c)
+            except OSError:
+                pass
+
+
+def pasta_comum():
+    """O Resolve divide esta pasta entre os usuários. Aberta como /tmp: todos criam, cada um só apaga o seu.
+    Sem seguir atalhos, para a permissão nunca cair em outra pasta."""
+    pai = os.path.dirname(COMUM)
+    try:
+        for c, modo in ((pai, 0o755), (COMUM, 0o1777)):
+            os.makedirs(c, exist_ok=True)
+            fd = os.open(c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                os.fchown(fd, 0, 0)
+                os.fchmod(fd, modo)
+            finally:
+                os.close(fd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EEXIST):
+            raise Erro(f"A pasta {pai} foi trocada por um atalho. Apague esse atalho e tente de novo.")
+        raise
+
+
+def integrar(placa):
+    """Atalhos, ícones, tipos de arquivo, aparelhos USB e bibliotecas dos painéis. Devolve os arquivos criados fora de /opt."""
+    feitos = []
+
+    def por(caminho, texto=None, origem=None):
+        if dono_dpkg(caminho):
+            return                       # nunca por cima de arquivo de um pacote
+        os.makedirs(os.path.dirname(caminho), exist_ok=True)
+        if origem:
+            with open(origem, "rb") as f, open(caminho + ".gurim-novo", "wb") as g:
+                shutil.copyfileobj(f, g)
+            os.chmod(caminho + ".gurim-novo", 0o644)
+            os.replace(caminho + ".gurim-novo", caminho)
+        else:
+            gravar(caminho, texto)
+        feitos.append(caminho)
+
+    for destino, (origem, nome) in ATALHOS.items():
+        with open(f"{DESTINO}/share/{origem}", encoding="utf-8") as f:
+            por(f"{APPS}/{destino}", atalho(f.read(), nome, placa, origem == "DaVinciResolve.desktop"))
+    velho = f"{APPS}/com.blackmagicdesign.resolve-Installer.desktop"     # do instalador original: removeria por outro caminho
+    if os.path.exists(velho) and not dono_dpkg(velho):
+        os.unlink(velho)
+    g = f"{DESTINO}/graphics"
+    for origem, destino in (("DV_ResolveBin.png", "64x64/mimetypes/application-x-resolvebin.png"),
+                            ("DV_ResolveProj.png", "64x64/mimetypes/application-x-resolveproj.png"),
+                            ("DV_ResolveTimeline.png", "64x64/mimetypes/application-x-resolvetimeline.png"),
+                            ("DV_ServerAccess.png", "64x64/mimetypes/application-x-resolvedbkey.png"),
+                            ("DV_TemplateBundle.png", "64x64/mimetypes/application-x-resolvetemplatebundle.png"),
+                            *[(f"{n}_{t}x{t}_{c}.png", f"{t}x{t}/{c}/{n}.png") for t in (48, 256) for n, c in
+                              (("blackmagicraw-player", "apps"), ("blackmagicraw-speedtest", "apps"),
+                               ("application-x-braw-clip", "mimetypes"), ("application-x-braw-sidecar", "mimetypes"))]):
+        if os.path.isfile(f"{g}/{origem}"):
+            por(f"{ICONES}/{destino}", origem=f"{g}/{origem}")
+    for x in ("resolve.xml", "blackmagicraw.xml"):
+        if os.path.isfile(f"{DESTINO}/share/{x}"):
+            por(f"{MIME}/{x}", origem=f"{DESTINO}/share/{x}")
+    tirar_regras_antigas()
+    por(REGRA, REGRAS)
+    # painéis e mesas da Blackmagic: o Resolve procura estas bibliotecas exatamente em /usr/lib64
+    tgz = f"{DESTINO}/share/panels/dvpanel-framework-linux-x86_64.tgz"
+    if os.path.isfile(tgz):
+        import tarfile
+        with tarfile.open(tgz) as t:
+            for m in t:
+                n = os.path.normpath(m.name)
+                if m.isfile() and re.fullmatch(r"(lib/)?lib[\w.+-]+", n):
+                    c = f"/usr/lib64/{n}"
+                    if dono_dpkg(c) or (n.startswith("libc++") and "/" not in n):
+                        continue
+                    os.makedirs(os.path.dirname(c), exist_ok=True)
+                    mais_nova = f"{DESTINO}/libs/{os.path.basename(n)}"
+                    with (open(mais_nova, "rb") if n.startswith("lib/libc++") and os.path.isfile(mais_nova) else t.extractfile(m)) as f, \
+                            open(c + ".gurim-novo", "wb") as s:
+                        shutil.copyfileobj(f, s)
+                    os.chmod(c + ".gurim-novo", 0o755)
+                    os.replace(c + ".gurim-novo", c)
+                    feitos.append(c)
+    if not os.path.lexists(CERT) and os.path.exists("/etc/ssl/certs/ca-certificates.crt"):   # downloads extras do Resolve
+        os.makedirs(os.path.dirname(CERT), exist_ok=True)
+        os.symlink("/etc/ssl/certs/ca-certificates.crt", CERT)
+        feitos.append(CERT)
+    pasta_comum()
+    atualizar_bancos()
+    return feitos
+
+
+def atualizar_bancos():
+    for a in (["update-mime-database", "/usr/share/mime"], ["update-desktop-database", "-q", APPS],
+              ["gtk-update-icon-cache", "-q", "-f", ICONES], ["udevadm", "control", "--reload"],
+              ["udevadm", "trigger", "--subsystem-match=usb", "--subsystem-match=hidraw"]):
+        if shutil.which(a[0]):
+            rodar(a)
+
+
+def desintegrar(arquivos, menos=()):
+    permitidas = (APPS + "/com.blackmagicdesign.", ICONES + "/", MIME + "/", REGRA, "/usr/lib64/", CERT)
+    for c in arquivos:
+        if isinstance(c, str) and c not in menos and os.path.normpath(c) == c and c.startswith(permitidas) and not dono_dpkg(c):
+            try:
+                os.unlink(c)
+            except FileNotFoundError:
+                pass
+    for d in ("/usr/lib64/lib", "/etc/pki/tls/certs", "/etc/pki/tls", "/etc/pki"):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- pedidos
+def sem_volta():
+    """Daqui em diante um pedido de parar não interrompe: é a troca das pastas, que leva segundos."""
+    for x in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(x, signal.SIG_IGN)
+
+
+def isolar(*pastas):
+    """Leva as pastas para dentro de uma que só o administrador abre, para ninguém mexer nelas durante a operação."""
+    shutil.rmtree(NOVO, ignore_errors=True)
+    os.mkdir(NOVO, 0o700)
+    for de, nome in pastas:
+        os.rename(de, f"{NOVO}/{nome}")
+
+
+def pode_mexer():
+    if os.path.islink(DESTINO):
+        raise Erro("A pasta /opt/resolve é um atalho para outro lugar. Não vou mexer nela.")
+    if os.path.lexists(DESTINO):
+        d = dono_dpkg(f"{DESTINO}/bin/resolve")
+        if d:
+            raise Erro(f"O DaVinci Resolve foi instalado pelo pacote {d}. Remova esse pacote antes.")
+    if aberto():
+        raise Erro("O DaVinci Resolve está aberto. Feche e tente de novo.")
+
+
+def instalar(caminho):
+    u = quem()
+    pode_mexer()
+    if os.path.lexists(ANTERIOR) and os.path.lexists(DESTINO):
+        raise Erro("Ainda há uma versão anterior guardada. Apague-a na aba Manutenção antes de atualizar.")
+    fd = abrir_do_usuario(caminho, u)
+    progresso(1, "Conferindo o pacote")
+    with os.fdopen(os.dup(fd), "rb") as f:
+        try:
+            inicio = P.ler_run(f, os.fstat(fd).st_size)
+        except P.ErroDePacote as e:
+            raise Erro(str(e))
+    versao, studio = P._do_nome(os.path.basename(caminho))
+    shutil.rmtree(NOVO, ignore_errors=True)
+    total = listar(fd, inicio)
+    if os.path.isdir(DESTINO):
+        total += peso_da_pessoa(DESTINO)
+    if shutil.disk_usage(OPT).free < total + (2 << 30):
+        raise Erro(f"Falta espaço no disco do sistema: o DaVinci precisa de {(total + (2 << 30)) / 1e9:.0f} GB livres.")
+    if pediu_parar():
+        raise Erro("Instalação cancelada. Nada mudou no seu computador.")
+    usados = bibliotecas()
+    placa = preparar_placa(u)
+    try:
+        extrair(fd, inicio, 10, 84)
+        arvore = f"{NOVO}/arvore"
+        progresso(85, "Arrumando as permissões")
+        arrumar(arvore, u)
+        havia = os.path.isdir(DESTINO)
+        so_restos = havia and not os.path.isfile(f"{DESTINO}/bin/resolve")   # o que ficou de uma remoção anterior
+        ficou = 0
+        if havia:
+            progresso(88, "Levando a sua licença, LUTs e plug-ins")
+            ficou = levar(DESTINO, arvore)
+        progresso(91, "Calculando a identificação do pacote")
+        h = hashlib.sha256()
+        os.lseek(fd, 0, os.SEEK_SET)
+        while b := os.read(fd, 8 << 20):
+            h.update(b)
+            if pediu_parar():
+                raise Erro("Instalação cancelada. Nada mudou no seu computador.")
+        os.sync()
+        pode_mexer()
+        progresso(97, "Terminando")
+        sem_volta()
+        antigo = ler_json(REGISTRO)
+        if havia:
+            os.rename(DESTINO, ANTERIOR)
+        try:
+            os.rename(arvore, DESTINO)
+        except OSError:
+            if havia:
+                os.rename(ANTERIOR, DESTINO)
+            raise
+    finally:
+        os.close(fd)
+        shutil.rmtree(NOVO, ignore_errors=True)
+    try:
+        if havia and not so_restos:
+            os.makedirs(ESTADO, exist_ok=True)
+            gravar(REGISTRO_ANT, json.dumps(antigo or {"versao": ""}, ensure_ascii=False, indent=1))
+        feitos = integrar(placa)
+        desintegrar(antigo.get("arquivos", []), menos=feitos)
+        marcados = proteger(usados + placa["pacotes"])
+        gravar(REGISTRO, json.dumps({"versao": versao, "studio": studio, "sha256": h.hexdigest(), "arquivos": feitos,
+                                     "marcados": sorted(set(marcados) | set(antigo.get("marcados", []))), "placa": placa},
+                                    ensure_ascii=False, indent=1))
+    except Exception:
+        # sem os atalhos a instalação não serve: volta ao que era
+        shutil.rmtree(DESTINO, ignore_errors=True)
+        if havia:
+            os.rename(ANTERIOR, DESTINO)
+            if antigo:
+                gravar(REGISTRO, json.dumps(antigo, ensure_ascii=False, indent=1))
+        else:
+            desintegrar([f"{APPS}/{a}" for a in ATALHOS] + [REGRA])
+        raise
+    if so_restos and ficou:
+        guardado = f"{OPT}/resolve-arquivos-antigos-{int(time.time())}"
+        os.rename(ANTERIOR, guardado)
+        dizer("aviso", f"Alguns arquivos seus não foram copiados. Eles estão em {guardado}.")
+    elif so_restos:
+        shutil.rmtree(ANTERIOR)
+    if not placa["ok"]:
+        dizer("aviso", placa["texto"])
+    progresso(100, "Pronto")
+
+
+def refazer(reg, placa):
+    feitos = integrar(placa)
+    desintegrar(reg.get("arquivos", []), menos=feitos)
+    reg.update(arquivos=feitos, placa=placa)
+    reg["marcados"] = sorted(set(reg.get("marcados", [])) | set(proteger(placa["pacotes"])))
+    gravar(REGISTRO, json.dumps(reg, ensure_ascii=False, indent=1))
+
+
+def cuidar_da_placa():
+    u = quem()
+    if not os.path.isfile(f"{DESTINO}/bin/resolve"):
+        raise Erro("O DaVinci Resolve não está instalado.")
+    if dono_dpkg(f"{DESTINO}/bin/resolve"):
+        raise Erro("Este DaVinci Resolve foi instalado por outro pacote.")
+    progresso(5, "Conferindo os componentes")
+    usados = bibliotecas()
+    placa = preparar_placa(u, 40)
+    progresso(80, "Refazendo os atalhos")
+    reg = ler_json(REGISTRO)
+    refazer(reg, placa)
+    reg["marcados"] = sorted(set(reg.get("marcados", [])) | set(proteger(usados)))
+    gravar(REGISTRO, json.dumps(reg, ensure_ascii=False, indent=1))
+    if not placa["ok"]:
+        dizer("aviso", placa["texto"])
+    progresso(100, placa["texto"])
+
+
+def apagar(pasta):
+    if os.path.islink(pasta):
+        raise Erro(f"{pasta} é um atalho. Não vou apagar.")
+    shutil.rmtree(pasta)
+
+
+def apagar_anterior():
+    if not os.path.isdir(ANTERIOR):
+        raise Erro("Não há versão anterior guardada.")
+    if not os.path.isfile(f"{DESTINO}/bin/resolve"):
+        raise Erro("A versão atual não está no lugar. Use Voltar à versão anterior.")
+    progresso(20, "Apagando a versão anterior")
+    apagar(ANTERIOR)
+    if os.path.exists(REGISTRO_ANT):
+        os.unlink(REGISTRO_ANT)
+    progresso(100, "Pronto")
+
+
+def voltar():
+    quem()
+    pode_mexer()
+    if not os.path.isfile(f"{ANTERIOR}/bin/resolve"):
+        raise Erro("Não há versão anterior guardada.")
+    progresso(20, "Voltando à versão anterior")
+    atual, antigo = ler_json(REGISTRO), ler_json(REGISTRO_ANT)
+    sem_volta()
+    tem = os.path.isdir(DESTINO)
+    isolar(*([(DESTINO, "atual")] if tem else []), (ANTERIOR, "arvore"))
+    try:
+        if tem:
+            levar(f"{NOVO}/atual", f"{NOVO}/arvore")      # licença ou LUT posta depois da atualização também volta
+        os.rename(f"{NOVO}/arvore", DESTINO)
+    except Exception:
+        os.rename(f"{NOVO}/arvore", ANTERIOR)
+        if tem:
+            os.rename(f"{NOVO}/atual", DESTINO)
+        raise
+    antigo["marcados"] = sorted(set(antigo.get("marcados", [])) | set(atual.get("marcados", [])))
+    antigo["arquivos"] = sorted(set(antigo.get("arquivos", [])) | set(atual.get("arquivos", [])))
+    refazer(antigo, atual.get("placa") or preparar_placa(quem()))
+    if os.path.exists(REGISTRO_ANT):
+        os.unlink(REGISTRO_ANT)
+    progresso(80, "Limpando")
+    shutil.rmtree(NOVO, ignore_errors=True)
+    progresso(100, "Pronto")
+
+
+def remover():
+    pode_mexer()
+    if not os.path.isdir(DESTINO):
+        raise Erro("O DaVinci Resolve não está instalado.")
+    lista = lista_de(DESTINO)
+    if not lista:
+        raise Erro("Falta a lista de arquivos desta instalação. Instale o DaVinci de novo e depois remova.")
+    reg = ler_json(REGISTRO)
+    progresso(10, "Removendo o DaVinci Resolve")
+    sem_volta()
+    isolar((DESTINO, "atual"))
+    raiz = f"{NOVO}/atual"
+    ficam = set(da_pessoa(raiz))
+    for r, ds, fs in os.walk(raiz, topdown=False):
+        rel = os.path.relpath(r, raiz)
+        for n in fs + [d for d in ds if os.path.islink(os.path.join(r, d))]:
+            c = os.path.normpath(os.path.join(rel, n))
+            if c not in ficam:
+                os.unlink(os.path.join(r, n))
+        try:
+            os.rmdir(r)
+        except OSError:
+            pass
+    if os.path.isdir(raiz):
+        os.rename(raiz, DESTINO)
+    shutil.rmtree(NOVO, ignore_errors=True)
+    progresso(60, "Tirando os atalhos")
+    desintegrar(reg.get("arquivos", []) or [f"{APPS}/{a}" for a in ATALHOS])
+    tirar_regras_antigas()
+    if os.path.isdir(ANTERIOR):
+        progresso(75, "Apagando a versão anterior guardada")
+        apagar(ANTERIOR)
+    marcados = [m for m in reg.get("marcados", []) if isinstance(m, str) and re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", m)]
+    if marcados:
+        rodar(["apt-mark", "auto", *marcados])
+    shutil.rmtree(ESTADO, ignore_errors=True)
+    atualizar_bancos()
+    if ficam:
+        dizer("aviso", f"Ficaram em /opt/resolve {len(ficam)} arquivos que você acrescentou, como licença, LUTs ou plug-ins.")
+    progresso(100, "Pronto")
+
+
+def main():
+    pedidos = {"instalar": (instalar, 1), "placa": (cuidar_da_placa, 0), "voltar": (voltar, 0), "apagar-anterior": (apagar_anterior, 0),
+               "remover": (remover, 0)}
+    if os.geteuid() != 0 or len(sys.argv) < 2 or sys.argv[1] not in pedidos or len(sys.argv) - 2 != pedidos[sys.argv[1]][1]:
+        dizer("erro", "Pedido inválido.")
+        return 2
+    os.makedirs(ESTADO, exist_ok=True)
+    os.chmod(ESTADO, 0o755)
+    trava = open("/run/gurim-davinci.lock", "w")
+    try:
+        fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        dizer("erro", "Já há uma instalação do DaVinci em andamento.")
+        return 3
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, lambda *_: (_ for _ in ()).throw(Erro("Interrompido. Nada mudou no seu computador.")))
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    try:
+        f = pedidos[sys.argv[1]][0]
+        f(*sys.argv[2:])
+        return 0
+    except Erro as e:
+        dizer("erro", e)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        dizer("erro", f"Falha inesperada ({type(e).__name__}).")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

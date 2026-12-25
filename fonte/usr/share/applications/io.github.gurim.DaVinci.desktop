@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Gurim DaVinci
+GenericName=Instalador do DaVinci Resolve
+Comment=Instale o DaVinci Resolve no Gurim OS sem erros
+Exec=gurim-davinci %f
+Icon=gurim-davinci
+Terminal=false
+Categories=AudioVideo;Video;GTK;
+Keywords=davinci;resolve;blackmagic;instalar;instalador;vídeo;editor;
+StartupWMClass=gurim-davinci
+StartupNotify=true

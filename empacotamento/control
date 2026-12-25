@@ -1,0 +1,19 @@
+Package: gurim-davinci
+Version: 1.0.0
+Section: video
+Priority: optional
+Architecture: all
+Maintainer: Gurim OS <contato@gurimos.cloud>
+Depends: python3 (>= 3.11), python3-gi, gir1.2-gtk-3.0, gurim-comum (>= 1.0.2), pciutils, pkexec | policykit-1, squashfs-tools (>= 1:4.5), systemd
+Homepage: https://github.com/eritongrnascimento-svg/gurim-davinci
+Description: instala o DaVinci Resolve no Gurim OS
+ O DaVinci Resolve não vem neste pacote. A pessoa baixa o instalador para
+ Linux no site oficial da Blackmagic Design e aponta o arquivo; o Gurim
+ DaVinci confere o pacote, instala os componentes do sistema que faltam,
+ prepara a aceleração da placa NVIDIA (CUDA) ou AMD (OpenCL) e cria os
+ atalhos. Também atualiza, volta para a versão anterior e remove.
+ .
+ Remover este pacote não remove o DaVinci Resolve já instalado.
+ .
+ DaVinci Resolve é marca da Blackmagic Design Pty. Ltd., que não tem
+ ligação com este projeto.
